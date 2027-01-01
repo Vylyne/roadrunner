@@ -18,6 +18,10 @@ DEFAULT_I2C_SPEED = 100000
 
 CHECK_RUNOUT_TIMEOUT = .100 # read sensor value at this interval
 
+# How long a `serial:` read waits for a board that is not answering. One that
+# is answers in a millisecond or two, and the read returns then.
+SERIAL_REPLY_TIMEOUT = .050
+
 # Seconds between attempts to read the identity window while the read is
 # failing. Identity is static between reboots, so the successful read happens
 # once; this only paces the retries.
@@ -767,7 +771,6 @@ class RegisterReaderI2C(RegisterReaderGeneric):
 class RegisterReaderSerial(RegisterReaderGeneric):
     def __init__(self, serial : serial.Serial):
         self.serial = serial
-        self.buffer = bytes()
 
     def read(self):
         return self.decode_all(self.read_reg(SensorRegister.ALL, 10))
@@ -778,46 +781,59 @@ class RegisterReaderSerial(RegisterReaderGeneric):
         The framing does not carry a length: the reply is 0x05 0xff <reg>
         followed by however many bytes the firmware decided the register is,
         so caller and firmware have to agree in advance. That agreement is
-        IdentityRegister.SIZES and the register table it points at. """
+        IdentityRegister.SIZES and the register table it points at.
+
+        It is also what says when the reply is complete. This runs on
+        Klipper's reactor ten times a second, so it must return as soon as the
+        last byte is in: reading until the port goes quiet would hold up
+        everything else for the port's whole timeout on every poll. """
         try:
+            self._discard_pending()
             if self.serial.write(bytearray([0xf5, reg])) != 2:
                 logging.warning(f"Writing to serial failed")
                 return
 
-            while True:
-                data = self.serial.read()
-                if len(data) == 0:
-                    break
-                self.buffer += data
-
-            marker = None
-            for i in range(len(self.buffer)-1):
-                if self.buffer[i] == 0x05 and self.buffer[i+1] == 0xff:
-                    marker = i
-                    break
-
-            if marker is None:
-                logging.warning(f"Failed to find register marker in buffer")
-                self.buffer = bytes()
+            header = bytes([0x05, 0xff, reg])
+            buffer = self._read_reply(header, len(header) + length)
+            start = buffer.find(header)
+            if start < 0:
+                logging.warning(f"Failed to find reply to register {reg:#04x} "
+                                f"in {buffer.hex() or 'an empty buffer'}")
                 return
 
-            # Counted from the marker, not from the start of the buffer:
-            # anything before the marker is not part of this response.
-            if len(self.buffer) < marker + 3 + length:
+            data = buffer[start + len(header):]
+            if len(data) < length:
                 logging.warning(f"Not enough bytes read for response")
                 return
-
-            if (r := self.buffer[marker+2]) != reg:
-                logging.warning(f"Wrong register response ({r!r})")
-                self.buffer = self.buffer[marker+1:]
-                return
-
-            data = self.buffer[marker+3:marker+3+length]
-            self.buffer = self.buffer[marker+3+length:]
-            return bytearray(data)
-        except serial.SerialException:
+            return bytearray(data[:length])
+        except (serial.SerialException, OSError):
+            # in_waiting reports an unplugged board as a bare OSError, where
+            # read() and write() wrap it.
             logging.error("Unable to communicate with sensor")
             return
+
+    def _discard_pending(self):
+        """ Drop anything that arrived since the last read, so that a reply
+        which missed its deadline is not taken for the answer to this one. """
+        while pending := self.serial.in_waiting:
+            if not self.serial.read(pending):
+                break
+
+    def _read_reply(self, header, size):
+        """ Read until a `size` byte reply starting with `header` is complete,
+        or the port's timeout passes with nothing more arriving. Anything in
+        front of the header is not part of the reply and does not count. """
+        buffer = b""
+        deadline = time.monotonic() + SERIAL_REPLY_TIMEOUT
+        while True:
+            start = buffer.find(header)
+            missing = size - (len(buffer) - start if start >= 0 else 0)
+            if missing <= 0 or time.monotonic() >= deadline:
+                return buffer
+            data = self.serial.read(missing)
+            if not data:
+                return buffer
+            buffer += data
 
     def provision_admin(self, uuid_bytes : bytes, timeout : typing.Optional[float] = None
                         ) -> typing.Optional[typing.Tuple[int, typing.Optional[str]]]:
@@ -1273,7 +1289,8 @@ class HighResolutionFilamentSensor:
         to a plain open instead of refusing to start on a platform or a
         pyserial that cannot do it.
         """
-        kwargs = {"timeout": 0.05, "write_timeout": 0.05}
+        kwargs = {"timeout": SERIAL_REPLY_TIMEOUT,
+                  "write_timeout": SERIAL_REPLY_TIMEOUT}
         try:
             return serial.Serial(self.serial_port, self.baud,
                                  exclusive=True, **kwargs)
