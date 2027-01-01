@@ -401,37 +401,125 @@ def test_a_reconnect_drops_half_read_chunks(monkeypatch):
     assert reader._chunks == {}
 
 
+class RegisterPort:
+    """A `serial:` port that counts the reads which ran into the timeout.
+
+    A blocking read only comes back early if everything it asked for has
+    arrived, so asking for one byte too many costs the port's whole timeout -
+    on Klipper's reactor. `replies` maps a register to the exact bytes sent
+    back for it; `pending` is what was already waiting before the request."""
+
+    def __init__(self, replies=None, pending=b""):
+        self.replies = replies or {}
+        self.pending = bytearray(pending)
+        self.written = bytearray()
+        self.timeouts = 0
+
+    @property
+    def in_waiting(self):
+        return len(self.pending)
+
+    def write(self, data):
+        self.written += data
+        self.pending += self.replies.get(data[1], b"")
+        return len(data)
+
+    def read(self, size=1):
+        if len(self.pending) < size:
+            self.timeouts += 1
+        out = bytes(self.pending[:size])
+        del self.pending[:size]
+        return out
+
+
+def _register_reply(reg, payload):
+    return bytes([0x05, 0xff, reg]) + payload
+
+
 def test_serial_reader_frames_a_register_longer_than_read_all(monkeypatch):
     """The framing carries no length, so the caller's size has to drive it."""
     module = _load_extra(monkeypatch)
 
     reg = module.IdentityRegister
     payload = b"RR-0002".ljust(reg.SIZES[reg.SERIAL], b"\x00")
-
-    class FakeSerial:
-        def __init__(self):
-            # Leading noise the reader has to skip past to find the marker.
-            self.pending = bytearray(b"\x00\x01" + bytes([0x05, 0xff, reg.SERIAL]) + payload)
-            self.written = bytearray()
-
-        def write(self, data):
-            self.written += data
-            return len(data)
-
-        def read(self):
-            if not self.pending:
-                return b""
-            byte = self.pending[:1]
-            self.pending = self.pending[1:]
-            return bytes(byte)
-
-    port = FakeSerial()
+    port = RegisterPort({reg.SERIAL: _register_reply(reg.SERIAL, payload)})
     reader = module.RegisterReaderSerial(port)
 
     assert module.decode_identity_string(
         reader.read_reg(reg.SERIAL, reg.SIZES[reg.SERIAL])) == "RR-0002"
     assert bytes(port.written) == bytes([0xf5, reg.SERIAL])
-    assert reader.buffer == b""
+    assert port.timeouts == 0
+
+
+def test_serial_reader_does_not_wait_past_the_end_of_a_reply(monkeypatch):
+    """Ten times a second on the reactor: a complete reply has to be enough."""
+    module = _load_extra(monkeypatch)
+    reg = module.SensorRegister.ALL
+    payload = struct.pack("<BBll", 1, 1, -3, 1234)
+    port = RegisterPort({reg: _register_reply(reg, payload)})
+    reader = module.RegisterReaderSerial(port)
+
+    for _ in range(3):
+        regs = reader.read()
+        assert (regs.magnet_state, regs.filament_presence,
+                regs.full_turns, regs.angle) == (1, 1, -3, 1234)
+
+    assert port.timeouts == 0
+
+
+def test_serial_reader_skips_noise_in_front_of_the_reply(monkeypatch):
+    module = _load_extra(monkeypatch)
+    reg = module.SensorRegister.ALL
+    payload = bytes(range(10))
+    port = RegisterPort({reg: b"\x00\x01" + _register_reply(reg, payload)})
+
+    assert module.RegisterReaderSerial(port).read_reg(reg, 10) == payload
+    assert port.timeouts == 0
+
+
+def test_serial_reader_ignores_a_reply_that_missed_its_deadline(monkeypatch):
+    """Otherwise every later read answers the request before it."""
+    module = _load_extra(monkeypatch)
+    reg = module.SensorRegister.ALL
+    late = _register_reply(reg, b"\xaa" * 10)
+    port = RegisterPort({reg: _register_reply(reg, b"\xbb" * 10)}, pending=late)
+
+    assert module.RegisterReaderSerial(port).read_reg(reg, 10) == b"\xbb" * 10
+    assert port.pending == b""
+
+
+def test_serial_reader_skips_another_registers_reply(monkeypatch):
+    module = _load_extra(monkeypatch)
+    reg = module.SensorRegister.ALL
+    other = _register_reply(module.IdentityRegister.STATE, b"\x01")
+    port = RegisterPort({reg: other + _register_reply(reg, b"\xbb" * 10)})
+
+    assert module.RegisterReaderSerial(port).read_reg(reg, 10) == b"\xbb" * 10
+
+
+@pytest.mark.parametrize("sent", [0, 2, 3, 12])
+def test_serial_reader_gives_up_after_one_timeout_on_a_short_reply(monkeypatch, sent):
+    module = _load_extra(monkeypatch)
+    reg = module.SensorRegister.ALL
+    port = RegisterPort({reg: _register_reply(reg, b"\xbb" * 10)[:sent]})
+
+    assert module.RegisterReaderSerial(port).read_reg(reg, 10) is None
+    # The short read and the empty one that confirms it; never one per byte.
+    assert port.timeouts <= 2
+
+
+def test_serial_reader_survives_an_unplugged_board(monkeypatch):
+    """in_waiting raises a bare OSError there, not a SerialException."""
+    module = _load_extra(monkeypatch)
+
+    class UnpluggedPort(RegisterPort):
+        @property
+        def in_waiting(self):
+            raise OSError(5, "Input/output error")
+
+    reader = module.RegisterReaderSerial(UnpluggedPort())
+    assert reader.read_reg(module.SensorRegister.ALL, 10) is None
+    assert reader.read() is None
 
 
 def _generic_reader(module, payloads):
@@ -1442,6 +1530,10 @@ class AdminPort:
         self.reply = reply
         self.written = []
         self.pending = bytearray()
+
+    @property
+    def in_waiting(self):
+        return len(self.pending)
 
     def write(self, data):
         data = bytes(data)
