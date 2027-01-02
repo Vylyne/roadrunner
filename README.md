@@ -18,6 +18,8 @@
 - [x] Filament-presence detection and NeoPixel status indication
 - [x] UART, I2C, and USB-serial sensor transports
 - [x] Klipper runout, under-extrusion, and calibration support
+- [x] A USB-serial sensor that stops answering, or is unplugged and plugged back
+  in, reconnects by itself without holding up the print
 - [x] Persistent provisioned device identities with safe USB diagnostics
 - [x] Direct USB maintenance and ROM BOOTSEL recovery
 - [x] A board without a valid identity refuses to serve sensor data
@@ -124,6 +126,26 @@ install_script: install.sh
 primary_branch: main
 managed_services: klipper
 ```
+
+### USB serial recovery
+
+When a `serial:` sensor stops answering, the extra resets that one USB device and
+opens its port again. This happens in the background, so it does not hold up
+Klipper. There is no runout detection until the sensor answers again, which
+normally takes under a second. If that fails, it tries again after 5 seconds and
+then less and less often, up to once a minute.
+
+The reset needs write access to the USB device. On Debian the `picotool` package
+installs a udev rule that gives it to the `plugdev` group. Without it, add your
+own rule in `/etc/udev/rules.d/60-roadrunner.rules` and reconnect the sensor:
+
+```
+SUBSYSTEM=="usb", ATTR{idVendor}=="2e8a", ATTR{idProduct}=="000a", ATTR{product}=="Roadrunner", MODE="0660", GROUP="plugdev"
+```
+
+The user running Klipper has to be in that group. Without this access Klipper logs
+`Could not reset the USB connection`, and the sensor only comes back once it is
+unplugged and plugged in again.
 
 ## Configuration
 

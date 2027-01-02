@@ -436,6 +436,272 @@ def _register_reply(reg, payload):
     return bytes([0x05, 0xff, reg]) + payload
 
 
+def _silence_serial_reader(module, monkeypatch, port):
+    """A serial reader on a clock the test moves, already found silent."""
+    clock = types.SimpleNamespace(now=100.)
+    monkeypatch.setattr(module, "time", types.SimpleNamespace(
+        monotonic=lambda: clock.now))
+    reader = module.RegisterReaderSerial(port)
+    for _ in range(module.SERIAL_SILENT_POLLS):
+        assert reader.read() is None
+        clock.now += module.CHECK_RUNOUT_TIMEOUT
+    return reader, clock
+
+
+def test_serial_reader_stops_polling_a_silent_board(monkeypatch):
+    """A board that is plugged in but hung cost Klipper half of its reactor."""
+    module = _load_extra(monkeypatch)
+    port = RegisterPort()
+    reader, clock = _silence_serial_reader(module, monkeypatch, port)
+
+    requests = len(port.written)
+    for _ in range(40):
+        assert reader.read() is None
+        clock.now += module.CHECK_RUNOUT_TIMEOUT
+    assert len(port.written) == requests
+
+    clock.now += module.SERIAL_RETRY_MAX
+    assert reader.read() is None
+    assert reader.read() is None
+    assert len(port.written) == requests + 2
+
+
+def test_serial_reader_resumes_when_a_silent_board_answers(monkeypatch):
+    module = _load_extra(monkeypatch)
+    port = RegisterPort()
+    reader, clock = _silence_serial_reader(module, monkeypatch, port)
+
+    reg = module.SensorRegister.ALL
+    port.replies[reg] = _register_reply(reg, struct.pack("<BBll", 1, 1, 2, 3))
+    clock.now += module.SERIAL_RETRY_MAX
+    for _ in range(3):
+        regs = reader.read()
+        assert (regs.full_turns, regs.angle) == (2, 3)
+
+
+def test_serial_reader_keeps_polling_a_locked_board(monkeypatch):
+    """It answers every register with 0xff, which is not the same as silence."""
+    module = _load_extra(monkeypatch)
+    reg = module.SensorRegister.ALL
+    port = RegisterPort({reg: _register_reply(reg, b"\xff" * 10)})
+    reader = module.RegisterReaderSerial(port)
+
+    for _ in range(10):
+        assert reader.read() is None
+    assert len(port.written) == 20
+
+
+def test_serial_reader_logs_a_silent_board_once(monkeypatch, caplog):
+    module = _load_extra(monkeypatch)
+    with caplog.at_level(logging.INFO):
+        reader, clock = _silence_serial_reader(module, monkeypatch, RegisterPort())
+        before = len(caplog.records)
+        for _ in range(10):
+            clock.now += module.SERIAL_RETRY_MAX
+            reader.read()
+    assert len(caplog.records) == before
+    assert sum("stopped answering" in r.message for r in caplog.records) == 1
+
+
+class FakeRecovery:
+    """Recovery that finishes when the test says so."""
+
+    def __init__(self):
+        self.started = []
+        self.busy = False
+        self.port = None
+
+    def start(self, old):
+        self.started.append(old)
+        self.busy = True
+
+    def poll(self):
+        return self.busy
+
+    def take(self):
+        port, self.port = self.port, None
+        return port
+
+
+def _recovering_reader(module, monkeypatch, port):
+    clock = types.SimpleNamespace(now=100.)
+    monkeypatch.setattr(module, "time", types.SimpleNamespace(
+        monotonic=lambda: clock.now))
+    recovery = FakeRecovery()
+    reader = module.RegisterReaderSerial(port, recovery)
+    for _ in range(module.SERIAL_SILENT_POLLS + 1):
+        assert reader.read() is None
+    return reader, recovery, clock
+
+
+def _answering_port(module):
+    reg = module.SensorRegister.ALL
+    return RegisterPort(
+        {reg: _register_reply(reg, struct.pack("<BBll", 1, 1, 2, 3))})
+
+
+def test_serial_reader_hands_a_silent_port_over_and_takes_the_new_one(monkeypatch):
+    module = _load_extra(monkeypatch)
+    old = RegisterPort()
+    reader, recovery, clock = _recovering_reader(module, monkeypatch, old)
+    assert recovery.started == [old]
+
+    # The port is the other thread's now: nothing may touch it meanwhile.
+    requests = len(old.written)
+    assert reader.read() is None
+    assert reader.read_reg(module.SensorRegister.BOOT_MARKER, 4) is None
+    assert reader.provision_admin(b"\0" * 16) is None
+    assert len(old.written) == requests
+
+    recovery.port, recovery.busy = _answering_port(module), False
+    assert reader.read().full_turns == 2
+    assert reader.read().full_turns == 2
+    assert len(recovery.started) == 1
+
+
+def test_serial_reader_retries_a_lost_board_less_and_less_often(monkeypatch):
+    module = _load_extra(monkeypatch)
+    reader, recovery, clock = _recovering_reader(
+        module, monkeypatch, RegisterPort())
+
+    started = [clock.now]
+    while clock.now < 400.:
+        recovery.busy = False
+        count = len(recovery.started)
+        assert reader.read() is None
+        if len(recovery.started) > count:
+            started.append(clock.now)
+        clock.now += 1.
+
+    gaps = [round(b - a) for a, b in zip(started, started[1:])]
+    assert gaps == [5, 10, 20, 40, 60, 60, 60]
+    # Nothing came back, so there is no old port left to hand over.
+    assert recovery.started[1:] == [None] * len(gaps)
+
+
+class ClosablePort:
+    def __init__(self):
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+def _run_recovery(module, recovery, old):
+    recovery.start(old)
+    recovery._thread.join(5.)
+    assert not recovery.poll()
+    return recovery.take()
+
+
+def test_recovery_resets_then_closes_then_waits_for_the_port(monkeypatch):
+    module = _load_extra(monkeypatch)
+    events = []
+    old, new = ClosablePort(), ClosablePort()
+    monkeypatch.setattr(module, "reset_usb_device",
+                        lambda port: events.append(("reset", port, old.closed)))
+    attempts = [RuntimeError("no such port"), OSError("permission denied"), new]
+
+    def open_port():
+        assert old.closed
+        result = attempts.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    recovery = module.SerialRecovery("/dev/port", open_port)
+    assert _run_recovery(module, recovery, old) is new
+    # Closing first would wait for data a stuck board never takes.
+    assert events == [("reset", "/dev/port", False)]
+    assert recovery.take() is None
+
+
+def test_recovery_gives_up_when_the_port_stays_away(monkeypatch):
+    module = _load_extra(monkeypatch)
+    monkeypatch.setattr(module, "reset_usb_device", lambda port: None)
+    monkeypatch.setattr(module, "SERIAL_REAPPEAR_TIMEOUT", .05)
+
+    def open_port():
+        raise OSError("gone")
+
+    recovery = module.SerialRecovery("/dev/port", open_port)
+    assert _run_recovery(module, recovery, None) is None
+
+
+def test_recovery_does_not_keep_a_port_klipper_no_longer_wants(monkeypatch):
+    """A claimed port would stop the next Klipper start from connecting."""
+    module = _load_extra(monkeypatch)
+    monkeypatch.setattr(module, "reset_usb_device", lambda port: None)
+    new = ClosablePort()
+
+    def open_port():
+        recovery.cancel()
+        return new
+
+    recovery = module.SerialRecovery("/dev/port", open_port)
+    assert _run_recovery(module, recovery, None) is None
+    assert new.closed
+
+
+def _fake_usb_tty(tmp_path, product):
+    device = tmp_path / "devices" / "1-1.4.4"
+    interface = device / "1-1.4.4:1.0"
+    interface.mkdir(parents=True)
+    (device / "busnum").write_text("1\n")
+    (device / "devnum").write_text("6\n")
+    (device / "product").write_text(product + "\n")
+    tty = tmp_path / "tty" / "ttyACM0"
+    tty.mkdir(parents=True)
+    (tty / "device").symlink_to(interface)
+    return str(tmp_path / "tty")
+
+
+def test_only_a_roadrunner_is_ever_reset(monkeypatch, tmp_path):
+    """Its USB IDs are the Pico SDK defaults, shared with other boards."""
+    module = _load_extra(monkeypatch)
+
+    sysfs = _fake_usb_tty(tmp_path / "a", "Roadrunner")
+    assert module.usb_device_node("/dev/ttyACM0", sysfs) == "/dev/bus/usb/001/006"
+    assert module.usb_device_node("/dev/ttyACM1", sysfs) is None
+
+    sysfs = _fake_usb_tty(tmp_path / "b", "Pico")
+    assert module.usb_device_node("/dev/ttyACM0", sysfs) is None
+
+
+@pytest.mark.parametrize("marker, rebased", [(None, True), (False, True),
+                                             (True, False)])
+def test_a_serial_reconnect_rebases_unless_the_boot_marker_can_tell(
+        monkeypatch, marker, rebased):
+    """A replugged board counts from zero; a reset connection does not."""
+    module = _load_extra(monkeypatch)
+    sensor = _bare_sensor(module, module.RegisterReaderSerial(RegisterPort()))
+    sensor._respond_info = lambda msg, log=False: None
+    sensor.serial_port = "/dev/ttyACM0"
+    sensor._boot_marker_supported = marker
+    sensor._rebase_pending = False
+    sensor._commanded_moves = ["move"]
+
+    sensor._sensor_connected_changed(False, True, 0.)
+
+    assert sensor._rebase_pending is rebased
+    assert sensor._commanded_moves == ([] if rebased else ["move"])
+
+
+def test_serial_reader_does_not_grow_a_shared_timeout_error(monkeypatch):
+    """pyserial before 3.5 raises the same exception object every time."""
+    module = _load_extra(monkeypatch)
+    error = RuntimeError("Write timeout")
+
+    class StuckPort(RegisterPort):
+        def write(self, data):
+            raise error
+
+    reader = module.RegisterReaderSerial(StuckPort())
+    for _ in range(50):
+        assert reader.read_reg(module.SensorRegister.ALL, 10) is None
+    assert error.__traceback__ is None
+
+
 def test_serial_reader_frames_a_register_longer_than_read_all(monkeypatch):
     """The framing carries no length, so the caller's size has to drive it."""
     module = _load_extra(monkeypatch)
@@ -548,6 +814,7 @@ def _bare_sensor(module, reader):
     sensor._firmware_image = None
     sensor._identity_next_attempt = 0.
     sensor._boot_marker_supported = None
+    sensor.serial_port = None
     sensor._identity_locked = False
     sensor._identity_recheck_at = 0.
     sensor._provision_armed = False
@@ -1565,7 +1832,8 @@ def _serial_sensor(module, port, monkeypatch, auto_provision=True):
         "/dev/serial/by-id/usb-Vylyne_Roadrunner_RR-UNPROVISIONED-if00"
     sensor.baud = 115200
     sensor.auto_provision = auto_provision
-    sensor.printer = types.SimpleNamespace(config_error=ConfigError)
+    sensor.printer = types.SimpleNamespace(
+        config_error=ConfigError, register_event_handler=lambda *args: None)
     sensor._open_serial = lambda: port
     return sensor
 
