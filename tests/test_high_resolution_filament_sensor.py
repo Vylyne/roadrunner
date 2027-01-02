@@ -436,6 +436,88 @@ def _register_reply(reg, payload):
     return bytes([0x05, 0xff, reg]) + payload
 
 
+def _silence_serial_reader(module, monkeypatch, port):
+    """A serial reader on a clock the test moves, already found silent."""
+    clock = types.SimpleNamespace(now=100.)
+    monkeypatch.setattr(module, "time", types.SimpleNamespace(
+        monotonic=lambda: clock.now))
+    reader = module.RegisterReaderSerial(port)
+    for _ in range(module.SERIAL_SILENT_POLLS):
+        assert reader.read() is None
+        clock.now += module.CHECK_RUNOUT_TIMEOUT
+    return reader, clock
+
+
+def test_serial_reader_stops_polling_a_silent_board(monkeypatch):
+    """A board that is plugged in but hung cost Klipper half of its reactor."""
+    module = _load_extra(monkeypatch)
+    port = RegisterPort()
+    reader, clock = _silence_serial_reader(module, monkeypatch, port)
+
+    requests = len(port.written)
+    for _ in range(40):
+        assert reader.read() is None
+        clock.now += module.CHECK_RUNOUT_TIMEOUT
+    assert len(port.written) == requests
+
+    clock.now += module.SERIAL_SILENT_RETRY
+    assert reader.read() is None
+    assert reader.read() is None
+    assert len(port.written) == requests + 2
+
+
+def test_serial_reader_resumes_when_a_silent_board_answers(monkeypatch):
+    module = _load_extra(monkeypatch)
+    port = RegisterPort()
+    reader, clock = _silence_serial_reader(module, monkeypatch, port)
+
+    reg = module.SensorRegister.ALL
+    port.replies[reg] = _register_reply(reg, struct.pack("<BBll", 1, 1, 2, 3))
+    clock.now += module.SERIAL_SILENT_RETRY
+    for _ in range(3):
+        regs = reader.read()
+        assert (regs.full_turns, regs.angle) == (2, 3)
+
+
+def test_serial_reader_keeps_polling_a_locked_board(monkeypatch):
+    """It answers every register with 0xff, which is not the same as silence."""
+    module = _load_extra(monkeypatch)
+    reg = module.SensorRegister.ALL
+    port = RegisterPort({reg: _register_reply(reg, b"\xff" * 10)})
+    reader = module.RegisterReaderSerial(port)
+
+    for _ in range(10):
+        assert reader.read() is None
+    assert len(port.written) == 20
+
+
+def test_serial_reader_logs_a_silent_board_once(monkeypatch, caplog):
+    module = _load_extra(monkeypatch)
+    with caplog.at_level(logging.INFO):
+        reader, clock = _silence_serial_reader(module, monkeypatch, RegisterPort())
+        before = len(caplog.records)
+        for _ in range(10):
+            clock.now += module.SERIAL_SILENT_RETRY
+            reader.read()
+    assert len(caplog.records) == before
+    assert sum("stopped answering" in r.message for r in caplog.records) == 1
+
+
+def test_serial_reader_does_not_grow_a_shared_timeout_error(monkeypatch):
+    """pyserial before 3.5 raises the same exception object every time."""
+    module = _load_extra(monkeypatch)
+    error = RuntimeError("Write timeout")
+
+    class StuckPort(RegisterPort):
+        def write(self, data):
+            raise error
+
+    reader = module.RegisterReaderSerial(StuckPort())
+    for _ in range(50):
+        assert reader.read_reg(module.SensorRegister.ALL, 10) is None
+    assert error.__traceback__ is None
+
+
 def test_serial_reader_frames_a_register_longer_than_read_all(monkeypatch):
     """The framing carries no length, so the caller's size has to drive it."""
     module = _load_extra(monkeypatch)

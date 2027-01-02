@@ -21,6 +21,12 @@ CHECK_RUNOUT_TIMEOUT = .100 # read sensor value at this interval
 # How long a `serial:` read waits for a board that is not answering. One that
 # is answers in a millisecond or two, and the read returns then.
 SERIAL_REPLY_TIMEOUT = .050
+# After this many polls in a row without a reply, a `serial:` board is only
+# asked again every SERIAL_SILENT_RETRY seconds. Each of those attempts holds up
+# Klipper's reactor for the whole reply timeout, and at the normal ten polls a
+# second that is half of its time.
+SERIAL_SILENT_POLLS = 3
+SERIAL_SILENT_RETRY = 5.
 
 # Seconds between attempts to read the identity window while the read is
 # failing. Identity is static between reboots, so the successful read happens
@@ -771,9 +777,35 @@ class RegisterReaderI2C(RegisterReaderGeneric):
 class RegisterReaderSerial(RegisterReaderGeneric):
     def __init__(self, serial : serial.Serial):
         self.serial = serial
+        self._unanswered = 0
+        self._retry_time = 0.
 
     def read(self):
-        return self.decode_all(self.read_reg(SensorRegister.ALL, 10))
+        if self._silent and time.monotonic() < self._retry_time:
+            return
+
+        data = self.read_reg(SensorRegister.ALL, 10)
+        # Judged on the raw reply: a locked board answers, and decodes to None.
+        if data is None:
+            self._unanswered += 1
+            if self._unanswered == SERIAL_SILENT_POLLS:
+                logging.warning("The sensor stopped answering, trying again "
+                                f"every {SERIAL_SILENT_RETRY:.0f} seconds")
+            self._retry_time = time.monotonic() + SERIAL_SILENT_RETRY
+            return
+        if self._silent:
+            logging.info("The sensor is answering again")
+        self._unanswered = 0
+        return self.decode_all(data)
+
+    @property
+    def _silent(self):
+        return self._unanswered >= SERIAL_SILENT_POLLS
+
+    def _log_failure(self, message):
+        """ Say why a read failed, unless the board is already known to be
+        silent: that was logged once, and repeating it fills the log. """
+        logging.log(logging.DEBUG if self._silent else logging.WARNING, message)
 
     def read_reg(self, reg, length):
         """ Request one register and return its payload.
@@ -790,26 +822,32 @@ class RegisterReaderSerial(RegisterReaderGeneric):
         try:
             self._discard_pending()
             if self.serial.write(bytearray([0xf5, reg])) != 2:
-                logging.warning(f"Writing to serial failed")
+                self._log_failure("Writing to serial failed")
                 return
 
             header = bytes([0x05, 0xff, reg])
             buffer = self._read_reply(header, len(header) + length)
             start = buffer.find(header)
             if start < 0:
-                logging.warning(f"Failed to find reply to register {reg:#04x} "
-                                f"in {buffer.hex() or 'an empty buffer'}")
+                self._log_failure(
+                    f"Failed to find reply to register {reg:#04x} "
+                    f"in {buffer.hex() or 'an empty buffer'}")
                 return
 
             data = buffer[start + len(header):]
             if len(data) < length:
-                logging.warning(f"Not enough bytes read for response")
+                self._log_failure("Not enough bytes read for response")
                 return
             return bytearray(data[:length])
-        except (serial.SerialException, OSError):
+        except (serial.SerialException, OSError) as e:
             # in_waiting reports an unplugged board as a bare OSError, where
             # read() and write() wrap it.
-            logging.error("Unable to communicate with sensor")
+            self._log_failure(f"Unable to communicate with sensor: {e}")
+            # pyserial before 3.5 raises one shared exception for every write
+            # timeout, and Python adds to its traceback each time it is raised.
+            # Left alone that grows for as long as the board stays silent,
+            # until collecting garbage takes long enough to shut Klipper down.
+            e.__traceback__ = None
             return
 
     def _discard_pending(self):
