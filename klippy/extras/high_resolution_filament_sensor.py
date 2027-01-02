@@ -6,6 +6,7 @@
 import os
 import struct
 import logging
+import threading
 import time
 import typing
 import uuid
@@ -21,12 +22,23 @@ CHECK_RUNOUT_TIMEOUT = .100 # read sensor value at this interval
 # How long a `serial:` read waits for a board that is not answering. One that
 # is answers in a millisecond or two, and the read returns then.
 SERIAL_REPLY_TIMEOUT = .050
-# After this many polls in a row without a reply, a `serial:` board is only
-# asked again every SERIAL_SILENT_RETRY seconds. Each of those attempts holds up
-# Klipper's reactor for the whole reply timeout, and at the normal ten polls a
-# second that is half of its time.
+# After this many polls in a row without a reply, a `serial:` board is no longer
+# polled: each attempt holds up Klipper's reactor for the whole reply timeout,
+# and at ten polls a second that is half of its time. Its port is recovered off
+# the reactor instead. Retries start at SERIAL_RETRY_MIN seconds apart and
+# double up to SERIAL_RETRY_MAX, for a board that is never coming back.
 SERIAL_SILENT_POLLS = 3
-SERIAL_SILENT_RETRY = 5.
+SERIAL_RETRY_MIN = 5.
+SERIAL_RETRY_MAX = 60.
+# How long one recovery waits for the port to reappear after a USB reset.
+SERIAL_REAPPEAR_TIMEOUT = 3.
+
+# ioctl that makes the host reset a single USB device. From linux/usbdevice_fs.h:
+# _IO('U', 20).
+USBDEVFS_RESET = 0x5514
+# The USB product string of a Roadrunner. Its vendor and product IDs are the
+# Pico SDK defaults, so on their own they match any board using the SDK.
+USB_PRODUCT = "Roadrunner"
 
 # Seconds between attempts to read the identity window while the read is
 # failing. Identity is static between reboots, so the successful read happens
@@ -774,28 +786,141 @@ class RegisterReaderI2C(RegisterReaderGeneric):
             return
         return bytearray(params["response"])
 
+def usb_device_node(port, sysfs="/sys/class/tty"):
+    """ The /dev/bus/usb node of the Roadrunner behind a tty, or None when the
+    port is gone, is not USB, or belongs to something else. """
+    tty = os.path.basename(os.path.realpath(port))
+    # .../<usb device>/<usb interface>/tty/ttyACM0, and `device` points at the
+    # interface.
+    device = os.path.dirname(os.path.realpath(os.path.join(sysfs, tty, "device")))
+
+    def attribute(name):
+        with open(os.path.join(device, name)) as f:
+            return f.read().strip()
+
+    try:
+        if attribute("product") != USB_PRODUCT:
+            return None
+        return "/dev/bus/usb/%03d/%03d" % (
+            int(attribute("busnum")), int(attribute("devnum")))
+    except (OSError, ValueError):
+        return None
+
+def reset_usb_device(port):
+    """ Have the host reset the one USB device behind `port`.
+
+    Clears a USB connection that is stuck while the board is otherwise fine.
+    The board does not restart, so its turn count carries on. """
+    node = usb_device_node(port)
+    if node is None:
+        return
+    try:
+        import fcntl
+        fd = os.open(node, os.O_WRONLY)
+        try:
+            fcntl.ioctl(fd, USBDEVFS_RESET, 0)
+        finally:
+            os.close(fd)
+        logging.info(f"Reset the USB connection of {port}")
+    except (ImportError, OSError) as e:
+        logging.warning(f"Could not reset the USB connection of {port}: {e}")
+
+class SerialRecovery:
+    """ Gets a silent `serial:` port working again, without holding up Klipper.
+
+    Resetting a device, closing a port with unsent data and waiting for the
+    device to come back can all take seconds, so this runs on its own thread.
+    The old port belongs to that thread from start() on. """
+    def __init__(self, port, open_port):
+        self._port = port
+        self._open_port = open_port
+        self._thread : typing.Optional[threading.Thread] = None
+        self._result : typing.Optional[serial.Serial] = None
+        self._cancelled = False
+
+    def start(self, old):
+        self._result = None
+        self._thread = threading.Thread(target=self._run, args=(old,), daemon=True)
+        self._thread.start()
+
+    def poll(self):
+        """ True while still working. After that, take() has the outcome. """
+        return self._thread is not None and self._thread.is_alive()
+
+    def take(self):
+        """ The reopened port, or None when that did not work. """
+        result, self._result, self._thread = self._result, None, None
+        return result
+
+    def cancel(self):
+        """ Klipper is going away. A port opened after this would stay claimed
+        and keep the next start from connecting. """
+        self._cancelled = True
+
+    def _run(self, old):
+        try:
+            reset_usb_device(self._port)
+            if old is not None:
+                old.close()
+            deadline = time.monotonic() + SERIAL_REAPPEAR_TIMEOUT
+            while not self._cancelled:
+                try:
+                    port = self._open_port()
+                    if self._cancelled:
+                        port.close()
+                    else:
+                        self._result = port
+                    return
+                except (serial.SerialException, OSError):
+                    # Not there yet, or udev has not set its permissions yet.
+                    if time.monotonic() >= deadline:
+                        return
+                time.sleep(.1)
+        except Exception:
+            logging.exception(f"Recovering {self._port} failed")
+
 class RegisterReaderSerial(RegisterReaderGeneric):
-    def __init__(self, serial : serial.Serial):
+    def __init__(self, serial : serial.Serial,
+                 recovery : typing.Optional[SerialRecovery] = None):
         self.serial = serial
+        self._recovery = recovery
+        self._recovering = False
         self._unanswered = 0
         self._retry_time = 0.
+        self._retry_delay = SERIAL_RETRY_MIN
 
     def read(self):
-        if self._silent and time.monotonic() < self._retry_time:
-            return
+        if self._recovering:
+            if self._recovery.poll():
+                return
+            self._recovering = False
+            self.serial = self._recovery.take()
+        elif self._silent:
+            if time.monotonic() < self._retry_time:
+                return
+            self._retry_time = time.monotonic() + self._retry_delay
+            self._retry_delay = min(self._retry_delay * 2., SERIAL_RETRY_MAX)
+            if self._recovery is not None:
+                # Taken away from read_reg() too: two threads must not share it.
+                old, self.serial = self.serial, None
+                self._recovering = True
+                self._recovery.start(old)
+                return
 
         data = self.read_reg(SensorRegister.ALL, 10)
         # Judged on the raw reply: a locked board answers, and decodes to None.
         if data is None:
             self._unanswered += 1
             if self._unanswered == SERIAL_SILENT_POLLS:
-                logging.warning("The sensor stopped answering, trying again "
-                                f"every {SERIAL_SILENT_RETRY:.0f} seconds")
-            self._retry_time = time.monotonic() + SERIAL_SILENT_RETRY
+                logging.warning("The sensor stopped answering")
+                if self._recovery is None:
+                    self._retry_time = time.monotonic() + SERIAL_RETRY_MIN
             return
         if self._silent:
             logging.info("The sensor is answering again")
         self._unanswered = 0
+        self._retry_time = 0.
+        self._retry_delay = SERIAL_RETRY_MIN
         return self.decode_all(data)
 
     @property
@@ -819,6 +944,9 @@ class RegisterReaderSerial(RegisterReaderGeneric):
         Klipper's reactor ten times a second, so it must return as soon as the
         last byte is in: reading until the port goes quiet would hold up
         everything else for the port's whole timeout on every poll. """
+        if self.serial is None:
+            # Being recovered, or unplugged.
+            return
         try:
             self._discard_pending()
             if self.serial.write(bytearray([0xf5, reg])) != 2:
@@ -881,6 +1009,8 @@ class RegisterReaderSerial(RegisterReaderGeneric):
         CRC. Returns the reply's status and the serial it names, or None when
         no reply arrived - the board reboots straight after replying, so a
         missing reply is not proof of a refusal. """
+        if self.serial is None:
+            return None
         try:
             self.serial.write(build_admin_frame(ADMIN_OPCODE_PROVISION_UUID,
                                                 uuid_bytes))
@@ -1343,7 +1473,10 @@ class HighResolutionFilamentSensor:
         try:
             if self.serial_port:
                 ser = self._open_serial()
-                self.regs = RegisterReaderSerial(ser)
+                recovery = SerialRecovery(self.serial_port, self._open_serial)
+                self.printer.register_event_handler('klippy:disconnect',
+                                                    recovery.cancel)
+                self.regs = RegisterReaderSerial(ser, recovery)
                 # Resolved once, here, because the configured path is usually a
                 # /dev/serial/by-id symlink and what a host tool matches against
                 # is the device it points at.
@@ -1572,6 +1705,14 @@ class HighResolutionFilamentSensor:
             self._firmware_image = None
             self._identity_next_attempt = 0.
             self.regs.discard_partial_reads()
+            if self.serial_port:
+                # It may have come back as another tty.
+                self._device_path = os.path.realpath(self.serial_port)
+                if not self._boot_marker_supported:
+                    # Without the marker there is no telling a board that was
+                    # replugged, and counts from zero, from one that kept its
+                    # count. Rebase, so that neither reads as a move.
+                    self._rebase()
             if self._boot_marker_supported is False:
                 # It may have come back running newer firmware.
                 self._boot_marker_supported = None
@@ -1789,12 +1930,15 @@ class HighResolutionFilamentSensor:
         that spans the reset is missing whatever moved while the board was
         down, and would read as underextrusion. """
         self._resets += 1
-        self._rebase_pending = True
-        self._rebase_detected_polls = 0
-        self.clear_move_queue()
+        self._rebase()
         self._respond_info(
             f"Board reset detected ({boot_ms} ms since boot); position will be "
             f"rebased with no distance recorded across the reset", log=True)
+
+    def _rebase(self):
+        self._rebase_pending = True
+        self._rebase_detected_polls = 0
+        self.clear_move_queue()
 
     def _update_state_from_sensor(self):
         """ Read data from sensor and sets the internal state to match. """
